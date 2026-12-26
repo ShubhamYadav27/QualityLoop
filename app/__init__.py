@@ -1,0 +1,1 @@
+"""Vutto QualityLoop application package."""
