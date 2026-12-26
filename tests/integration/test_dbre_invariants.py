@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import Engine, text
-from sqlalchemy.exc import IntegrityError, ProgrammingError
+from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
 
@@ -116,8 +116,14 @@ def _seed_refurb_part(
     removed_at: datetime | None = None,
     category: str = "BRAKE",
     serial_no: str | None = None,
+    removal_reason: str | None = None,
 ) -> uuid.UUID:
     rpid = _uid()
+    resolved_removal_reason = (
+        removal_reason
+        if removal_reason is not None
+        else ("Seeded removal" if removed_at is not None else None)
+    )
     session.execute(
         text(
             "INSERT INTO public.refurb_parts ("
@@ -127,7 +133,7 @@ def _seed_refurb_part(
             "installed_at, removed_at, removal_reason, created_at"
             ") VALUES ("
             ":id, :id, 1, true, NULL, NULL, NULL, :rr, :pid, NULL, :cat, "
-            ":sn, NULL, :inst, :rem, NULL, :ts"
+            ":sn, NULL, :inst, :rem, :rem_reason, :ts"
             ")"
         ),
         {
@@ -138,6 +144,7 @@ def _seed_refurb_part(
             "sn": serial_no,
             "inst": installed_at,
             "rem": removed_at,
+            "rem_reason": resolved_removal_reason,
             "ts": datetime.now(UTC),
         },
     )
@@ -364,7 +371,7 @@ def test_concurrent_correction_race_no_branching(app_engine: Engine, app_session
             s.execute(
                 text(
                     "SELECT public.correct_refurb_part("
-                    ":rp, :actor, :reason, NULL, :rem, true)"
+                    ":rp, :actor, :reason, NULL, :rem, true, 'Concurrent removal')"
                 ),
                 {
                     "rp": rp1,
@@ -550,7 +557,8 @@ def test_vehicle_level_locks_block_concurrent_inserts_and_corrections(
         ),
         (
             "correct_refurb_part",
-            "SELECT public.correct_refurb_part(:rp, :actor, 'Concurrent fix', NULL, :rem, true)",
+            "SELECT public.correct_refurb_part("
+            ":rp, :actor, 'Concurrent fix', NULL, :rem, true, 'Concurrent removal')",
             {"rp": rp1, "actor": analyst, "rem": t0 + timedelta(days=1)},
         ),
     ):
@@ -655,7 +663,10 @@ def test_historical_assessment_replay_zero_candidate_and_temporal_boundaries(
 
     # 2. Correct P1 -> P2 (removed_at < failure_occurred_at)
     p2 = app_session.execute(
-        text("SELECT public.correct_refurb_part(:rp, :actor, 'Removed earlier', NULL, :rem, true)"),
+        text(
+            "SELECT public.correct_refurb_part("
+            ":rp, :actor, 'Removed earlier', NULL, :rem, true, 'Pre-claim wear')"
+        ),
         {"rp": p1, "actor": analyst, "rem": t_rem},
     ).scalar_one()
     app_session.commit()
@@ -1130,7 +1141,7 @@ def test_migrator_valid_source_correction_remains_functional(
         rp2 = mconn.execute(
             text(
                 "SELECT public.correct_refurb_part("
-                ":rp, :actor, 'Late removal', NULL, :rem, true)"
+                ":rp, :actor, 'Late removal', NULL, :rem, true, 'Workshop replacement')"
             ),
             {"rp": rp1, "actor": analyst, "rem": t_rem},
         ).scalar_one()
@@ -1209,3 +1220,418 @@ def test_migrator_valid_source_correction_remains_functional(
         assert rr_rows[1][3] is True
         assert rr_rows[1][4] is None
         assert rr_rows[1][5] is None
+
+
+def test_migration_0004_refurb_part_removal_invariants(app_session: Session) -> None:
+    """Verify ck_refurb_parts_removal_consistency and hardened correct_refurb_part as vutto_app."""
+    analyst = _seed_user(app_session, "ANALYST")
+    vid = _seed_vehicle(app_session)
+    pid = _seed_part(app_session)
+    t0 = datetime.now(UTC) - timedelta(days=10)
+    rr = _seed_refurb(app_session, vid, t0)
+    rp1 = _seed_refurb_part(app_session, rr, pid, t0)
+
+    # 1. Direct v1 INSERT with removed_at NOT NULL and blank/NULL removal_reason rejected (23514)
+    for bad_reason in (None, "", "   "):
+        with pytest.raises(IntegrityError) as exc_chk:
+            app_session.execute(
+                text(
+                    "INSERT INTO public.refurb_parts ("
+                    "id, logical_part_install_id, record_version, is_current, "
+                    "refurb_record_id, part_id, part_category, installed_at, "
+                    "removed_at, removal_reason, created_at"
+                    ") VALUES ("
+                    ":id, :id, 1, true, :rr, :pid, 'BRAKE', :t0, :rem, :reason, :t0)"
+                ),
+                {
+                    "id": _uid(),
+                    "rr": rr,
+                    "pid": pid,
+                    "t0": t0,
+                    "rem": t0 + timedelta(days=1),
+                    "reason": bad_reason,
+                },
+            )
+        assert getattr(exc_chk.value.orig, "sqlstate", None) == "23514"
+        app_session.rollback()
+
+    # 2. Direct v1 INSERT with removed_at NULL and non-NULL removal_reason rejected (23514)
+    with pytest.raises(IntegrityError) as exc_orphan_reason:
+        app_session.execute(
+            text(
+                "INSERT INTO public.refurb_parts ("
+                "id, logical_part_install_id, record_version, is_current, "
+                "refurb_record_id, part_id, part_category, installed_at, "
+                "removed_at, removal_reason, created_at"
+                ") VALUES ("
+                ":id, :id, 1, true, :rr, :pid, 'BRAKE', :t0, NULL, 'Dangling reason', :t0)"
+            ),
+            {"id": _uid(), "rr": rr, "pid": pid, "t0": t0},
+        )
+    assert getattr(exc_orphan_reason.value.orig, "sqlstate", None) == "23514"
+    app_session.rollback()
+
+    # 3. correct_refurb_part: new removal without reason rejected (22023)
+    with pytest.raises(DBAPIError) as exc_missing:
+        app_session.execute(
+            text(
+                "SELECT public.correct_refurb_part("
+                ":rp, :actor, 'Remove part', NULL, :rem, true, NULL)"
+            ),
+            {"rp": rp1, "actor": analyst, "rem": t0 + timedelta(days=2)},
+        )
+    assert getattr(exc_missing.value.orig, "sqlstate", None) == "22023"
+    app_session.rollback()
+
+    # 4. correct_refurb_part: blank removal reason rejected (22023)
+    with pytest.raises(DBAPIError) as exc_blank:
+        app_session.execute(
+            text(
+                "SELECT public.correct_refurb_part("
+                ":rp, :actor, 'Remove part', NULL, :rem, true, '   ')"
+            ),
+            {"rp": rp1, "actor": analyst, "rem": t0 + timedelta(days=2)},
+        )
+    assert getattr(exc_blank.value.orig, "sqlstate", None) == "22023"
+    app_session.rollback()
+
+    # 5. correct_refurb_part: removed_at < installed_at rejected (23514)
+    with pytest.raises(DBAPIError) as exc_order:
+        app_session.execute(
+            text(
+                "SELECT public.correct_refurb_part("
+                ":rp, :actor, 'Invalid dates', NULL, :rem, true, 'Early defect')"
+            ),
+            {"rp": rp1, "actor": analyst, "rem": t0 - timedelta(hours=1)},
+        )
+    assert getattr(exc_order.value.orig, "sqlstate", None) == "23514"
+    app_session.rollback()
+
+    # 6. Valid part removal succeeds & logs removal_reason
+    t_rem1 = t0 + timedelta(days=2)
+    rp2 = app_session.execute(
+        text(
+            "SELECT public.correct_refurb_part("
+            ":rp, :actor, 'Workshop removal', NULL, :rem, true, 'Relay coil open')"
+        ),
+        {"rp": rp1, "actor": analyst, "rem": t_rem1},
+    ).scalar_one()
+    app_session.commit()
+
+    rp2_row = app_session.execute(
+        text("SELECT removed_at, removal_reason FROM public.refurb_parts WHERE id = :id"),
+        {"id": rp2},
+    ).fetchone()
+    assert rp2_row is not None
+    assert rp2_row[0] == t_rem1
+    assert rp2_row[1] == "Relay coil open"
+
+    # 7. Existing valid removal retains its reason if no replacement reason is supplied
+    t_rem2 = t0 + timedelta(days=3)
+    rp3 = app_session.execute(
+        text(
+            "SELECT public.correct_refurb_part("
+            ":rp, :actor, 'Adjusted removal time', NULL, :rem, true, NULL)"
+        ),
+        {"rp": rp2, "actor": analyst, "rem": t_rem2},
+    ).scalar_one()
+    app_session.commit()
+
+    rp3_row = app_session.execute(
+        text("SELECT removed_at, removal_reason FROM public.refurb_parts WHERE id = :id"),
+        {"id": rp3},
+    ).fetchone()
+    assert rp3_row is not None
+    assert rp3_row[0] == t_rem2
+    assert rp3_row[1] == "Relay coil open"
+
+    # 8. Supplying blank reason against existing valid removal rejected (22023)
+    with pytest.raises(DBAPIError) as exc_blank_existing:
+        app_session.execute(
+            text(
+                "SELECT public.correct_refurb_part("
+                ":rp, :actor, 'Blank out reason', NULL, NULL, false, '')"
+            ),
+            {"rp": rp3, "actor": analyst},
+        )
+    assert getattr(exc_blank_existing.value.orig, "sqlstate", None) == "22023"
+    app_session.rollback()
+
+    # 9. Clearing removed_at while passing non-NULL removal_reason rejected (22023)
+    with pytest.raises(DBAPIError) as exc_dangling:
+        app_session.execute(
+            text(
+                "SELECT public.correct_refurb_part("
+                ":rp, :actor, 'Bad clear', NULL, NULL, true, 'Keep reason')"
+            ),
+            {"rp": rp3, "actor": analyst},
+        )
+    assert getattr(exc_dangling.value.orig, "sqlstate", None) == "22023"
+    app_session.rollback()
+
+    # 10. Clearing removed_at clears removal_reason automatically -> satisfies CHECK
+    rp4 = app_session.execute(
+        text(
+            "SELECT public.correct_refurb_part("
+            ":rp, :actor, 'Revert accidental removal', NULL, NULL, true, NULL)"
+        ),
+        {"rp": rp3, "actor": analyst},
+    ).scalar_one()
+    app_session.commit()
+
+    rp4_row = app_session.execute(
+        text("SELECT removed_at, removal_reason FROM public.refurb_parts WHERE id = :id"),
+        {"id": rp4},
+    ).fetchone()
+    assert rp4_row == (None, None)
+
+
+def test_migration_0004_vehicle_registration_history_immutability_and_catalog(
+    app_session: Session,
+    migrator_engine: Engine,
+) -> None:
+    """Verify registration-history guard triggers, vutto_app boundaries, and 0004 catalog ACLs."""
+    analyst = _seed_user(app_session, "ANALYST")
+    other_user = _seed_user(app_session, "ADMIN")
+    vid1 = _seed_vehicle(app_session)
+    vid2 = _seed_vehicle(app_session)
+    t_eff = datetime.now(UTC) - timedelta(days=5)
+    plate_norm = f"KA01AB{_tag()[:4]}"
+    plate_raw = f" {plate_norm[:2]}-{plate_norm[2:]} "
+
+    # 1. Direct INSERT of closed/effective_to-set history row by vutto_app rejected (42501)
+    bad_ts = t_eff + timedelta(days=1)
+    for bad_current, bad_eff_to in ((False, bad_ts), (True, bad_ts)):
+        with pytest.raises(DBAPIError) as exc_ins:
+            app_session.execute(
+                text(
+                    "INSERT INTO public.vehicle_registration_history ("
+                    "id, vehicle_id, registration_no, registration_no_normalized, "
+                    "is_current, effective_from, effective_to, "
+                    "change_reason, recorded_by, recorded_at"
+                    ") VALUES ("
+                    ":id, :vid, :raw, :norm, :cur, :efrom, :eto, 'Fabricated', :actor, :ts)"
+                ),
+                {
+                    "id": _uid(),
+                    "vid": vid1,
+                    "raw": plate_raw,
+                    "norm": plate_norm,
+                    "cur": bad_current,
+                    "efrom": t_eff,
+                    "eto": bad_eff_to,
+                    "actor": analyst,
+                    "ts": t_eff,
+                },
+            )
+        assert getattr(exc_ins.value.orig, "sqlstate", None) == "42501"
+        app_session.rollback()
+
+    # 2. Valid active history insert succeeds
+    h1 = _uid()
+    app_session.execute(
+        text(
+            "INSERT INTO public.vehicle_registration_history ("
+            "id, vehicle_id, registration_no, registration_no_normalized, "
+            "is_current, effective_from, effective_to, change_reason, recorded_by, recorded_at"
+            ") VALUES ("
+            ":id, :vid, :raw, :norm, true, :efrom, NULL, 'Initial registration', :actor, :ts)"
+        ),
+        {
+            "id": h1,
+            "vid": vid1,
+            "raw": plate_raw,
+            "norm": plate_norm,
+            "efrom": t_eff,
+            "actor": analyst,
+            "ts": t_eff,
+        },
+    )
+    app_session.commit()
+
+    # 3. Duplicate active plate on different vehicle rejected (23505)
+    with pytest.raises(IntegrityError) as exc_dup_plate:
+        app_session.execute(
+            text(
+                "INSERT INTO public.vehicle_registration_history ("
+                "id, vehicle_id, registration_no, registration_no_normalized, "
+                "is_current, effective_from, effective_to, change_reason, recorded_by, recorded_at"
+                ") VALUES ("
+                ":id, :vid, :raw, :norm, true, :efrom, NULL, 'Collision', :actor, :ts)"
+            ),
+            {
+                "id": _uid(),
+                "vid": vid2,
+                "raw": plate_raw,
+                "norm": plate_norm,
+                "efrom": t_eff,
+                "actor": analyst,
+                "ts": t_eff,
+            },
+        )
+    assert getattr(exc_dup_plate.value.orig, "sqlstate", None) == "23505"
+    app_session.rollback()
+
+    # 4. In-place edit while keeping is_current=true or modifying immutable columns rejected (42501)
+    for stmt, params in (
+        (
+            "UPDATE public.vehicle_registration_history "
+            "SET registration_no = 'NEW' WHERE id = :id",
+            {"id": h1},
+        ),
+        (
+            "UPDATE public.vehicle_registration_history "
+            "SET is_current = false, effective_to = :eto, "
+            "registration_no_normalized = 'TAMPERED' WHERE id = :id",
+            {"id": h1, "eto": t_eff + timedelta(hours=1)},
+        ),
+        (
+            "UPDATE public.vehicle_registration_history "
+            "SET is_current = false, effective_to = :eto, "
+            "recorded_by = :other WHERE id = :id",
+            {"id": h1, "eto": t_eff + timedelta(hours=1), "other": other_user},
+        ),
+        (
+            "UPDATE public.vehicle_registration_history "
+            "SET is_current = false, effective_to = :eto, "
+            "effective_from = :ef2 WHERE id = :id",
+            {"id": h1, "eto": t_eff + timedelta(hours=1), "ef2": t_eff - timedelta(hours=1)},
+        ),
+    ):
+        with pytest.raises(ProgrammingError) as exc_mut:
+            app_session.execute(text(stmt), params)
+        assert getattr(exc_mut.value.orig, "sqlstate", None) == "42501"
+        app_session.rollback()
+
+    # 5. Closing active row with NULL or effective_to < effective_from rejected (23514)
+    for bad_eto in (None, t_eff - timedelta(minutes=1)):
+        with pytest.raises(IntegrityError) as exc_win:
+            app_session.execute(
+                text(
+                    "UPDATE public.vehicle_registration_history "
+                    "SET is_current = false, effective_to = :eto WHERE id = :id"
+                ),
+                {"id": h1, "eto": bad_eto},
+            )
+        assert getattr(exc_win.value.orig, "sqlstate", None) == "23514"
+        app_session.rollback()
+
+    # 6. Valid active-to-closed transition succeeds as vutto_app
+    t_close = t_eff + timedelta(days=1)
+    app_session.execute(
+        text(
+            "UPDATE public.vehicle_registration_history "
+            "SET is_current = false, effective_to = :eto WHERE id = :id"
+        ),
+        {"id": h1, "eto": t_close},
+    )
+    app_session.commit()
+
+    # 7. Closed historical row UPDATE rejected for BOTH vutto_app and vutto_migrator (42501)
+    with pytest.raises(ProgrammingError) as exc_closed_app:
+        app_session.execute(
+            text(
+                "UPDATE public.vehicle_registration_history "
+                "SET change_reason = 'rewrite' WHERE id = :id"
+            ),
+            {"id": h1},
+        )
+    assert getattr(exc_closed_app.value.orig, "sqlstate", None) == "42501"
+    app_session.rollback()
+
+    with migrator_engine.connect() as mconn:
+        with pytest.raises(ProgrammingError) as exc_closed_mig:
+            mconn.execute(
+                text(
+                    "UPDATE public.vehicle_registration_history "
+                    "SET effective_to = :eto WHERE id = :id"
+                ),
+                {"id": h1, "eto": t_close + timedelta(days=1)},
+            )
+        assert getattr(exc_closed_mig.value.orig, "sqlstate", None) == "42501"
+        mconn.rollback()
+
+    # 8. vutto_app trigger-bypass / DDL / role-escalation attempts rejected (42501)
+    for bypass_sql in (
+        "DELETE FROM public.vehicle_registration_history WHERE id = :id",
+        "TRUNCATE TABLE public.vehicle_registration_history",
+        (
+            "ALTER TABLE public.vehicle_registration_history "
+            "DISABLE TRIGGER trg_vehicle_registration_history_guard_update"
+        ),
+        "SET ROLE vutto_migrator",
+    ):
+        with pytest.raises(ProgrammingError) as exc_bypass:
+            app_session.execute(text(bypass_sql), {"id": h1})
+        assert getattr(exc_bypass.value.orig, "sqlstate", None) == "42501"
+        app_session.rollback()
+
+    # 9. Catalog security verification
+    with migrator_engine.connect() as mconn:
+        chk = mconn.execute(
+            text(
+                "SELECT pg_get_constraintdef(oid, true) FROM pg_constraint "
+                "WHERE conrelid = 'public.refurb_parts'::regclass "
+                "AND conname = 'ck_refurb_parts_removal_consistency'"
+            )
+        ).scalar_one()
+        assert "removal_reason IS NULL" in chk
+        assert "removal_reason ~" in chk
+
+        trgs = [
+            tuple(row)
+            for row in mconn.execute(
+                text(
+                    "SELECT t.tgname, t.tgenabled FROM pg_trigger t "
+                    "WHERE t.tgrelid = 'public.vehicle_registration_history'::regclass "
+                    "AND NOT t.tgisinternal ORDER BY t.tgname"
+                )
+            ).fetchall()
+        ]
+        assert trgs == [
+            ("trg_vehicle_registration_history_guard_insert", "O"),
+            ("trg_vehicle_registration_history_guard_update", "O"),
+        ]
+
+        procs = [
+            tuple(row)
+            for row in mconn.execute(
+                text(
+                    "SELECT p.proname, pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig, "
+                    "has_function_privilege('vutto_app', p.oid, 'EXECUTE'), "
+                    "has_function_privilege('public', p.oid, 'EXECUTE') "
+                    "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                    "WHERE n.nspname = 'public' AND p.proname IN ("
+                    "'correct_refurb_part', "
+                    "'fn_guard_vehicle_registration_history_insert', "
+                    "'fn_guard_vehicle_registration_history_update') "
+                    "ORDER BY p.proname"
+                )
+            ).fetchall()
+        ]
+        assert procs == [
+            (
+                "correct_refurb_part",
+                "vutto_migrator",
+                True,
+                ["search_path=pg_catalog, public"],
+                True,
+                False,
+            ),
+            (
+                "fn_guard_vehicle_registration_history_insert",
+                "vutto_migrator",
+                False,
+                ["search_path=pg_catalog, public"],
+                False,
+                False,
+            ),
+            (
+                "fn_guard_vehicle_registration_history_update",
+                "vutto_migrator",
+                False,
+                ["search_path=pg_catalog, public"],
+                False,
+                False,
+            ),
+        ]

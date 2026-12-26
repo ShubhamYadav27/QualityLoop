@@ -486,7 +486,7 @@ def test_source_correction_and_qc_internal_security_definer(app_session: Session
         app_session.execute(
             text(
                 "SELECT public.correct_refurb_part("
-                ":rp, :actor, 'Late removal', NULL, :rem, true)"
+                ":rp, :actor, 'Late removal', NULL, :rem, true, 'Faulty sensor')"
             ),
             {"rp": rp_v1, "actor": readonly_id, "rem": t_rem},
         )
@@ -496,7 +496,7 @@ def test_source_correction_and_qc_internal_security_definer(app_session: Session
     rp_v2 = app_session.execute(
         text(
             "SELECT public.correct_refurb_part("
-            ":rp, :actor, 'Workshop confirmed removal', NULL, :rem, true)"
+            ":rp, :actor, 'Workshop confirmed removal', NULL, :rem, true, 'Faulty sensor')"
         ),
         {"rp": rp_v1, "actor": analyst_id, "rem": t_rem},
     ).scalar_one()

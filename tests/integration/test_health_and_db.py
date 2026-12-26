@@ -21,7 +21,7 @@ def test_postgres_16_and_sqlalchemy_2x_verified(app_engine: Engine) -> None:
 def test_alembic_revision_and_exact_21_tables(migrator_engine: Engine) -> None:
     with migrator_engine.connect() as conn:
         rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert rev == "0003_milestone1_insert_guards"
+        assert rev == "0004_m3_integrity_hardening"
 
         tables = {
             row[0]

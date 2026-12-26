@@ -131,6 +131,12 @@ class RefurbPart(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             name="ck_refurb_parts_removed_after_installed",
         ),
         CheckConstraint(
+            "(removed_at IS NULL AND removal_reason IS NULL) "
+            "OR (removed_at IS NOT NULL AND removal_reason IS NOT NULL "
+            "AND removal_reason ~ '[^[:space:]]')",
+            name="ck_refurb_parts_removal_consistency",
+        ),
+        CheckConstraint(
             "serial_no IS NULL OR (length(btrim(serial_no)) > 0 "
             "AND serial_no = upper(btrim(serial_no)) AND serial_no !~ '[[:cntrl:]]')",
             name="ck_refurb_parts_serial_norm",
