@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr = Field(..., min_length=32)
     jwt_algorithm: Literal["HS256"] = "HS256"
     jwt_access_token_expire_minutes: int = Field(default=30, ge=5, le=1440)
+    jwt_issuer: str = Field(default="vutto-qualityloop", min_length=1, max_length=128)
+    jwt_audience: str = Field(default="vutto-qualityloop-api", min_length=1, max_length=128)
 
     @field_validator(
         "database_url",
@@ -64,6 +66,14 @@ class Settings(BaseSettings):
         if len(raw) < 32:
             raise ValueError("JWT_SECRET_KEY must be at least 32 characters long.")
         return value
+
+    @field_validator("jwt_issuer", "jwt_audience")
+    @classmethod
+    def check_non_blank_jwt_claims(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("JWT issuer and audience must not be blank.")
+        return cleaned
 
     @model_validator(mode="after")
     def validate_non_test_secrets(self) -> "Settings":

@@ -433,7 +433,7 @@ def test_historical_source_event_idempotency_and_concurrency(
                 "SET is_current = false, superseded_by_id = :c3, superseded_at = :ts "
                 "WHERE id = :c2"
             ),
-            {"c3": c3_id, "c2": c2, "ts": datetime.now(UTC)},
+            {"c3": c3_id, "c2": c2, "ts": datetime.now(UTC) + timedelta(seconds=1)},
         )
         with pytest.raises(ProgrammingError):
             mconn.execute(
@@ -455,7 +455,7 @@ def test_historical_source_event_idempotency_and_concurrency(
                     "vid": vid,
                     "fat": t_fail,
                     "rep": t_fail + timedelta(hours=1),
-                    "ts": datetime.now(UTC),
+                    "ts": datetime.now(UTC) + timedelta(seconds=1),
                 },
             )
         mconn.rollback()

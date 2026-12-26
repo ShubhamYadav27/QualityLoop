@@ -78,6 +78,18 @@ Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/ready
 - `GET /api/v1/health/live` returns `{"status":"alive"}` (`200 OK`) without querying PostgreSQL.
 - `GET /api/v1/health/ready` returns `{"status":"ready","database":"connected"}` (`200 OK`) when PostgreSQL 16 is reachable, or `{"status":"not_ready","database":"unavailable"}` (`503 Service Unavailable`) when PostgreSQL is unreachable.
 
+### 7. Local Initial-Admin Bootstrap (Development Only)
+
+No default administrator credentials are committed to the repository. In `local` (or `test`) environments with zero existing `ADMIN` users, provide an explicit password meeting the policy (`12-128` characters with uppercase, lowercase, digit, and symbol) via `VUTTO_BOOTSTRAP_ADMIN_PASSWORD` (or interactive prompt):
+
+```powershell
+$env:VUTTO_BOOTSTRAP_ADMIN_PASSWORD = "<choose-strong-local-password>"
+.\.venv\Scripts\python.exe -m app.cli bootstrap-admin --username local_admin --email local_admin@example.test
+Remove-Item Env:VUTTO_BOOTSTRAP_ADMIN_PASSWORD
+```
+
+`bootstrap-admin` refuses execution when `APP_ENV` is `staging` or `production`, and refuses to run if an `ADMIN` account already exists.
+
 ---
 
 ## Verification Commands
@@ -94,5 +106,7 @@ All automated integration tests execute strictly against the isolated `vutto_qua
 
 ## Current Milestone Scope & Limitations
 
-- **Implemented (Milestone 1)**: Project scaffold, `.venv`, Docker Compose PostgreSQL 16 with `vutto_migrator`/`vutto_app` role bootstrap, all 21 SQLAlchemy 2.x models, `0001_initial_schema.py`, `0002_milestone1_dbre_invariants.py`, and `0003_milestone1_final_insert_guards.py` migrations (constraints, indexes, triggers, `qc_internal`, `SECURITY DEFINER` functions), `/api/v1/health/live`, `/api/v1/health/ready`, and Milestone 1 unit + PostgreSQL 16 integration tests.
-- **Planned, not yet implemented (Milestones 2–10)**: Business domain API endpoints (vehicle registration, refurbishment lifecycle, warranty ingestion, attribution, repeat-failure intelligence, financial exposure, QC workflow, JWT auth routes, synthetic seed script).
+- **Implemented (Milestones 1–2)**:
+  - **Milestone 1**: Project scaffold, `.venv`, Docker Compose PostgreSQL 16 with `vutto_migrator`/`vutto_app` role bootstrap, all 21 SQLAlchemy 2.x models, `0001_initial_schema.py`, `0002_milestone1_dbre_invariants.py`, and `0003_milestone1_final_insert_guards.py` migrations, `/api/v1/health/live`, `/api/v1/health/ready`, and DBRE integration tests.
+  - **Milestone 2**: Argon2id password hashing + policy validation, HS256 JWT issuance/verification (`sub`, `exp`, `iat`, `nbf`, `iss`, `aud`, `token_type`), DB-backed `get_current_user` & `require_roles` RBAC dependencies, `/api/v1/auth/login`, `/api/v1/auth/me`, ADMIN-only `/api/v1/users` lifecycle endpoints with concurrent last-admin locking, transactional `AuditService` + `/api/v1/audit-logs`, and local-only `bootstrap-admin` CLI.
+- **Planned, not yet implemented (Milestones 3–10)**: Business domain API endpoints (vehicle registration, refurbishment lifecycle, warranty ingestion, attribution, repeat-failure intelligence, financial exposure, QC workflow, synthetic seed script).
