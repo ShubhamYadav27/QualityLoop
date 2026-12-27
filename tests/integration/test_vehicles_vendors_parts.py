@@ -707,9 +707,15 @@ def test_vendors_and_parts_crud_immutability_and_audit(
         json={"status": "INACTIVE", "reason": "No-op"},
     )
     assert noop_vnd.status_code == 200
-    vnd_audits = app_session.execute(
-        select(AuditLog).where(AuditLog.entity_id == uuid.UUID(vnd["id"]))
-    ).scalars().all()
+    vnd_audits = (
+        app_session.execute(
+            select(AuditLog)
+            .where(AuditLog.entity_id == uuid.UUID(vnd["id"]))
+            .order_by(AuditLog.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
     assert [a.action for a in vnd_audits] == ["VENDOR_CREATED", "VENDOR_UPDATED"]
 
     # Parts: create (no vendor_id!), dup SKU 409, strict compatible_makes_models, patch & clear
@@ -812,9 +818,15 @@ def test_vendors_and_parts_crud_immutability_and_audit(
     assert p_clear.status_code == 200
     assert p_clear.json()["compatible_makes_models"] is None
 
-    part_audits = app_session.execute(
-        select(AuditLog).where(AuditLog.entity_id == uuid.UUID(part["id"]))
-    ).scalars().all()
+    part_audits = (
+        app_session.execute(
+            select(AuditLog)
+            .where(AuditLog.entity_id == uuid.UUID(part["id"]))
+            .order_by(AuditLog.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
     assert [a.action for a in part_audits] == ["PART_CREATED", "PART_UPDATED", "PART_UPDATED"]
 
 
